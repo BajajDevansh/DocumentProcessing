@@ -1,7 +1,10 @@
+from datetime import datetime, timezone
 from io import BytesIO
+from typing import Any
 
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
     Depends,
     File,
     HTTPException,
@@ -16,6 +19,7 @@ from starlette.concurrency import run_in_threadpool
 
 from auth import authorize_user, hash_password, login, verify_password
 from config import db
+from llm_service import generate_pdf_report
 
 router = APIRouter()
 _bearer_scheme = HTTPBearer(auto_error=False)
@@ -62,11 +66,12 @@ async def login_controller(credentials: LoginRequest) -> dict[str, str]:
 
 @router.post(
     "/users/{user_id}/pdfs",
-    status_code=status.HTTP_201_CREATED,
+    status_code=status.HTTP_202_ACCEPTED,
 )
 async def upload_pdf(
     user_id: str,
     request: Request,
+    background_tasks: BackgroundTasks,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
 ) -> dict[str, str]:
     if credentials is None:
@@ -96,15 +101,18 @@ async def upload_pdf(
         pdf_data.extend(chunk)
 
     filename = request.headers.get("x-filename", "upload.pdf")
-    return await _store_pdf(str(claims["sub"]), filename, pdf_data)
+    return await _store_pdf(
+        str(claims["sub"]), filename, pdf_data, background_tasks
+    )
 
 
 @router.post(
     "/users/{user_id}/pdfs/multipart",
-    status_code=status.HTTP_201_CREATED,
+    status_code=status.HTTP_202_ACCEPTED,
 )
 async def upload_pdf_multipart(
     user_id: str,
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
 ) -> dict[str, str]:
@@ -131,12 +139,95 @@ async def upload_pdf_multipart(
         )
 
     return await _store_pdf(
-        str(claims["sub"]), file.filename or "upload.pdf", pdf_data
+        str(claims["sub"]),
+        file.filename or "upload.pdf",
+        pdf_data,
+        background_tasks,
+    )
+
+
+@router.get("/users/{user_id}/pdfs")
+async def get_docs_by_user(
+    user_id: str,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+) -> dict[str, Any]:
+    if credentials is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Bearer token required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    claims = authorize_user(credentials.credentials, user_id)
+    owner_id = str(claims["sub"])
+
+    docs = await run_in_threadpool(
+        lambda: list(
+            db["pdfs.files"]
+            .find({"metadata.owner_id": owner_id})
+            .sort("uploadDate", -1)
+        )
+    )
+    return {
+        "user_id": owner_id,
+        "documents": [_serialize_pdf_doc(doc) for doc in docs],
+    }
+
+
+def _serialize_pdf_doc(doc: dict[str, Any]) -> dict[str, Any]:
+    metadata = doc.get("metadata") or {}
+    upload_date = doc.get("uploadDate")
+    updated_at = metadata.get("updated_at")
+    return {
+        "file_id": str(doc["_id"]),
+        "filename": doc.get("filename"),
+        "owner_id": metadata.get("owner_id"),
+        "content_type": metadata.get("content_type"),
+        "length": doc.get("length"),
+        "upload_date": upload_date.isoformat() if upload_date else None,
+        "updated_at": updated_at.isoformat() if updated_at else None,
+        "status": metadata.get("status"),
+        "report": metadata.get("report"),
+        "error": metadata.get("error"),
+    }
+
+
+def _process_pdf_in_background(
+    file_id: Any, pdf_data: bytes, filename: str
+) -> None:
+    try:
+        report = generate_pdf_report(pdf_data, filename)
+    except Exception as exc:
+        db["pdfs.files"].update_one(
+            {"_id": file_id},
+            {
+                "$set": {
+                    "metadata.status": "failed",
+                    "metadata.error": str(exc),
+                    "metadata.updated_at": datetime.now(timezone.utc),
+                }
+            },
+        )
+        return
+
+    db["pdfs.files"].update_one(
+        {"_id": file_id},
+        {
+            "$set": {
+                "metadata.status": "processed",
+                "metadata.report": report,
+                "metadata.error": None,
+                "metadata.updated_at": datetime.now(timezone.utc),
+            }
+        },
     )
 
 
 async def _store_pdf(
-    owner_id: str, filename: str, pdf_data: bytes | bytearray
+    owner_id: str,
+    filename: str,
+    pdf_data: bytes | bytearray,
+    background_tasks: BackgroundTasks,
 ) -> dict[str, str]:
     if not pdf_data.startswith(b"%PDF-"):
         raise HTTPException(
@@ -150,10 +241,27 @@ async def _store_pdf(
     if not filename.lower().endswith(".pdf"):
         filename += ".pdf"
 
+    now = datetime.now(timezone.utc)
     file_id = await run_in_threadpool(
         _pdf_bucket.upload_from_stream,
         filename,
         BytesIO(pdf_data),
-        metadata={"owner_id": owner_id, "content_type": "application/pdf"},
+        metadata={
+            "owner_id": owner_id,
+            "content_type": "application/pdf",
+            "status": "processing",
+            "report": None,
+            "error": None,
+            "updated_at": now,
+        },
     )
-    return {"file_id": str(file_id), "filename": filename, "status": "stored"}
+
+    background_tasks.add_task(
+        _process_pdf_in_background, file_id, bytes(pdf_data), filename
+    )
+
+    return {
+        "file_id": str(file_id),
+        "filename": filename,
+        "status": "processing",
+    }
